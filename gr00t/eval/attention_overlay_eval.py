@@ -91,6 +91,25 @@ Caveats worth keeping in mind
 - Averaging over 8 layers and all heads hides disagreement between them. Use --layers to
   inspect a single layer if a specific one is of interest.
 
+Extended methods (additive; ``attention`` and ``gradcam`` above are unchanged)
+------------------------------------------------------------------------------
+See ``attention_rollout_gradcam_implementation_plan.md`` for the reasoning and literature.
+
+    resolved          ResolvedAttentionBackend — forward-only. Keeps attention separate per
+                      denoising step, block and query row (state token / decoded action rows /
+                      padding rows), and also records the DiT self-attention blocks. This is what
+                      makes the state token visible.
+    relevance         RelevanceBackend — encoder-decoder relevance propagation (Chefer, Gur &
+                      Wolf 2021) through vl_self_attention and every DiT block; 'grad_attn' needs
+                      one backward pass through the action head only, 'attn' none.
+    feature_gradcam   FeatureGradCAMBackend — real Grad-CAM on a vision-tower block's output.
+    ig                IntegratedGradientsBackend — Integrated Gradients on pixel_values, with a
+                      completeness check per call. ig_steps x the cost of gradcam.
+
+``OcclusionProbe`` (no CLI mode) is the erasure/faithfulness test used to validate any of them.
+The gradient-based extended methods differentiate only the decoded action region (first
+``len(action.delta_indices)`` rows, real action dims), not the padded tensor ``gradcam`` uses.
+
 Examples
 --------
     cd /home/sharan/Isaac-GR00T
@@ -738,6 +757,972 @@ class GradCAMBackend(SaliencyBackend):
 
 
 # --------------------------------------------------------------------------------------
+# Extended methods (additive: nothing above this banner is modified)
+#
+# Design and literature: gr00t/eval/attention_rollout_gradcam_implementation_plan.md.
+# Everything here observes the existing model through hooks or a temporarily swapped
+# attention processor; no file under gr00t/model is touched.
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QueryLayout:
+    """Row layout of the DiT query stream ``sa_embs = cat(state_features, action_features)``.
+
+    ``state_features`` is one token (gr00t_n1d7.py reshapes the state history to ``[B, 1, ...]``)
+    and ``action_features`` has ``config.action_horizon`` rows, of which only the first
+    ``len(action.delta_indices)`` are decoded; the rest are padding the training loss masks out.
+    """
+
+    n_state: int
+    n_action: int
+    n_total: int
+
+    def rows(self, which: str) -> slice:
+        end_action = self.n_state + self.n_action
+        table = {
+            "all": slice(0, self.n_total),
+            "state": slice(0, self.n_state),
+            "action": slice(self.n_state, end_action),
+            "padding": slice(end_action, self.n_total),
+            "action+padding": slice(self.n_state, self.n_total),
+        }
+        if which not in table:
+            raise ValueError(f"rows must be one of {sorted(table)}, got {which!r}")
+        return table[which]
+
+
+def _dit_layer_kinds(dit: torch.nn.Module) -> dict[str, list[int]]:
+    """Block indices per attention kind, mirroring AlternateVLDiT.forward's routing."""
+    n = int(getattr(dit, "attend_text_every_n_blocks", 2))
+    total = len(dit.transformer_blocks)
+    return {
+        "image": [i for i in range(total) if i % 2 == 0 and i % (2 * n) != 0],
+        "text": [i for i in range(total) if i % 2 == 0 and i % (2 * n) == 0],
+        "self": [i for i in range(total) if i % 2 == 1],
+    }
+
+
+def _attention_probs(
+    attn: torch.nn.Module,
+    query_in: torch.Tensor,
+    key_in: torch.Tensor,
+    mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """``softmax(QKᵀ/√d)`` as ``(B, H, Q, K)`` float32 — same recompute as
+    ``_AttentionScoreAccumulator._accumulate``, but returned instead of reduced."""
+    heads = attn.heads
+    q = attn.to_q(query_in)
+    k = attn.to_k(key_in)
+    b, t, inner = q.shape
+    s = k.shape[1]
+    head_dim = inner // heads
+    q = q.view(b, t, heads, head_dim).transpose(1, 2).float()
+    k = k.view(b, s, heads, head_dim).transpose(1, 2).float()
+    logits = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(head_dim)
+    if mask is not None:
+        m = mask
+        while m.dim() < 4:
+            m = m.unsqueeze(1)
+        if m.dtype == torch.bool:
+            logits = logits.masked_fill(~m, torch.finfo(logits.dtype).min)
+        else:
+            logits = logits + m.to(logits.dtype)
+    return torch.nan_to_num(torch.softmax(logits, dim=-1), nan=0.0)
+
+
+def _merge_aware_positions(t: int, gh: int, gw: int, merge: int) -> np.ndarray:
+    """``(t*gh*gw, 2)`` [row, col] on the patch grid for each flat ``pixel_values`` / vision-token
+    index — the same decode ``GradCAMBackend._grad_to_maps`` loops over, vectorized."""
+    idx = np.arange(t * gh * gw)
+    mw = idx % merge
+    idx = idx // merge
+    mh = idx % merge
+    idx = idx // merge
+    wb = idx % (gw // merge)
+    idx = idx // (gw // merge)
+    hb = idx % (gh // merge)
+    return np.stack([hb * merge + mh, wb * merge + mw], axis=1)
+
+
+def _camera_patch_ranges(grid: np.ndarray, n_cameras: int) -> list[tuple[int, int, int, int, int]]:
+    """``(start, end, t, gh, gw)`` per camera over the concatenated patch sequence."""
+    ranges, cursor = [], 0
+    for cam in range(min(n_cameras, len(grid))):
+        t, gh, gw = (int(x) for x in grid[cam])
+        n = t * gh * gw
+        ranges.append((cursor, cursor + n, t, gh, gw))
+        cursor += n
+    return ranges
+
+
+def _scatter_patch_values(values: np.ndarray, t: int, gh: int, gw: int, merge: int) -> np.ndarray:
+    """One value per patch (merge-aware order) -> ``(gh, gw)`` grid, averaged over ``t``."""
+    pos = _merge_aware_positions(t, gh, gw, merge)
+    out = np.zeros((gh, gw), np.float64)
+    cnt = np.zeros((gh, gw), np.float64)
+    np.add.at(out, (pos[:, 0], pos[:, 1]), np.asarray(values, np.float64))
+    np.add.at(cnt, (pos[:, 0], pos[:, 1]), 1.0)
+    return (out / np.maximum(cnt, 1.0)).astype(np.float32)
+
+
+def _token_maps_helpers(
+    policy: Gr00tPolicy,
+) -> tuple[ImageAttentionCapture, TextAttentionCapture]:
+    """Unattached capture objects, used only for their token -> camera / token -> text mapping.
+
+    Their ``image_mask`` / ``image_grid_thw`` / ``input_ids`` are filled in by the caller, so the
+    existing ``per_camera_maps`` / ``language_tokens`` logic is reused instead of duplicated.
+    """
+    image_helper = ImageAttentionCapture(policy, None)
+    return image_helper, TextAttentionCapture(policy, image_helper)
+
+
+# -- 1. Forward-only, fully resolved attention -----------------------------------------
+
+
+@dataclass
+class ResolvedAttention:
+    """Head-averaged attention kept separate per denoising step, block, and query row.
+
+    Arrays are ``(n_denoise_steps, n_layers, Q, K)``: ``image``/``text`` have ``K`` = backbone
+    sequence length (zero outside the block's image/text mask), ``self_attn`` has ``K = Q``.
+    ``rows`` selects query rows via :class:`QueryLayout` (``"action"`` = the decoded horizon only).
+    """
+
+    image: np.ndarray | None
+    text: np.ndarray | None
+    self_attn: np.ndarray | None
+    image_layers: list[int]
+    text_layers: list[int]
+    self_layers: list[int]
+    layout: QueryLayout
+
+    def _array(self, kind: str) -> tuple[np.ndarray, list[int]]:
+        arr = {"image": self.image, "text": self.text, "self": self.self_attn}[kind]
+        layers = {"image": self.image_layers, "text": self.text_layers, "self": self.self_layers}[
+            kind
+        ]
+        if arr is None:
+            raise ValueError(f"{kind!r} attention was not captured")
+        return arr, layers
+
+    def matrix(
+        self, kind: str = "image", step: int | None = None, layer: int | None = None
+    ) -> np.ndarray:
+        """``(Q, K)`` averaged over denoising steps and layers unless one is selected.
+        ``layer`` is a DiT block index (e.g. 2), not a position in the list."""
+        arr, layers = self._array(kind)
+        a = arr if step is None else arr[step : step + 1]
+        a = a if layer is None else a[:, layers.index(layer) : layers.index(layer) + 1]
+        return a.mean(axis=(0, 1))
+
+    def scores(
+        self,
+        kind: str = "image",
+        rows: str = "action",
+        step: int | None = None,
+        layer: int | None = None,
+    ) -> np.ndarray:
+        """``(K,)`` mean attention of the selected query rows. ``rows="all"`` with no step/layer
+        reproduces ``ImageAttentionCapture.mean_scores()`` (the legacy number)."""
+        return self.matrix(kind, step, layer)[self.layout.rows(rows)].mean(axis=0)
+
+    def scores_per_step(self, kind: str = "image", rows: str = "action") -> np.ndarray:
+        """``(n_denoise_steps, K)`` — the DAAM-style timestep-resolved view."""
+        arr, _ = self._array(kind)
+        return arr.mean(axis=1)[:, self.layout.rows(rows)].mean(axis=1)
+
+    def scores_per_layer(self, kind: str = "image", rows: str = "action") -> np.ndarray:
+        """``(n_layers, K)`` — per-block view, layers in ``*_layers`` order."""
+        arr, _ = self._array(kind)
+        return arr.mean(axis=0)[:, self.layout.rows(rows)].mean(axis=1)
+
+
+class ResolvedAttentionRecorder:
+    """Forward pre-hooks on DiT ``attn1`` modules that record head-averaged attention per
+    (denoising step, block), for image cross-, text cross- and self-attention alike.
+
+    The self-attention case is the one ``_AttentionScoreAccumulator._make_hook`` skips
+    (``encoder_hidden_states is None``): here the keys are the query stream itself. The denoising
+    step is counted by a pre-hook on the DiT, which the Euler loop calls once per step.
+    """
+
+    def __init__(self, dit: torch.nn.Module, layers: dict[str, list[int]]):
+        self.dit = dit
+        self.layers = {k: list(v) for k, v in layers.items() if v}
+        self._handles: list[Any] = []
+        self._step = -1
+        self._records: dict[str, dict[tuple[int, int], torch.Tensor]] = {}
+        self.reset()
+
+    def reset(self) -> None:
+        self._step = -1
+        self._records = {kind: {} for kind in self.layers}
+
+    def attach(self) -> None:
+        def count_step(_module, _args, _kwargs):
+            self._step += 1
+
+        self._handles.append(self.dit.register_forward_pre_hook(count_step, with_kwargs=True))
+        for kind, idxs in self.layers.items():
+            for idx in idxs:
+                attn = self.dit.transformer_blocks[idx].attn1
+                self._handles.append(
+                    attn.register_forward_pre_hook(self._make_hook(kind, idx), with_kwargs=True)
+                )
+
+    def detach(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+
+    def _make_hook(self, kind: str, idx: int):
+        def hook(module, args, kwargs):
+            query_in = args[0] if args else kwargs.get("hidden_states")
+            encoder = kwargs.get("encoder_hidden_states")
+            if query_in is None or (kind == "self") != (encoder is None):
+                return
+            key_in = query_in if kind == "self" else encoder
+            mask = None if kind == "self" else kwargs.get("attention_mask")
+            with torch.no_grad():
+                probs = _attention_probs(module, query_in, key_in, mask)
+            self._records[kind][(self._step, idx)] = probs.mean(dim=1)[0].cpu()
+
+        return hook
+
+    def arrays(self) -> dict[str, np.ndarray | None]:
+        out: dict[str, np.ndarray | None] = {}
+        for kind, recs in self._records.items():
+            if not recs:
+                out[kind] = None
+                continue
+            steps = sorted({s for s, _ in recs})
+            out[kind] = np.stack(
+                [
+                    np.stack([recs[(s, i)].numpy() for i in self.layers[kind]])
+                    for s in steps
+                ]
+            ).astype(np.float32)
+        return out
+
+
+class ResolvedAttentionBackend(SaliencyBackend):
+    """Forward-only attention with the three things ``AttentionBackend`` averages away kept apart:
+
+    - **query rows**: state token vs. decoded action rows vs. padding rows (see
+      :class:`QueryLayout`); ``AttentionBackend`` averages all of them together;
+    - **denoising step** (DAAM-style, Tang et al. 2023) and **block**;
+    - **self-attention** among state/action tokens, which ``AttentionBackend`` never hooks.
+
+    ``compute()`` returns per-camera maps of the ``rows`` selection (default: decoded action rows)
+    and stores the full :class:`ResolvedAttention` in ``self.last``. The legacy flat-average
+    scores from an attached ``ImageAttentionCapture`` are kept in ``self.last_legacy_scores`` so
+    ``self.last.scores("image", rows="all")`` can be checked against them. Predictions are
+    bit-identical to ``AttentionBackend``: everything here only observes.
+
+    Hooks are attached only for the duration of ``compute()``, so this backend can stay alive
+    next to gradient-based backends without its hooks firing on their forwards (the legacy
+    ``AttentionBackend`` keeps its hooks attached until ``close()``).
+    """
+
+    default_map_shape = (8, 8)
+
+    def __init__(
+        self,
+        policy: Gr00tPolicy,
+        seed: int = 0,
+        rows: str = "action",
+        capture_text: bool = True,
+        capture_self: bool = True,
+    ):
+        self.policy = policy
+        self.seed = seed
+        self.rows = rows
+        self.image_capture = ImageAttentionCapture(policy, None)
+        self.text_helper = TextAttentionCapture(policy, self.image_capture)  # mapping only
+        kinds = _dit_layer_kinds(self.image_capture.dit)
+        if not capture_text:
+            kinds["text"] = []
+        if not capture_self:
+            kinds["self"] = []
+        self.kinds = kinds
+        self.recorder = ResolvedAttentionRecorder(self.image_capture.dit, kinds)
+        self.n_action = len(policy.modality_configs["action"].delta_indices)
+        self.last: ResolvedAttention | None = None
+        self.last_legacy_scores: np.ndarray | None = None
+
+    def compute(self, parsed_obs, n_cameras):
+        self.image_capture.reset()
+        self.recorder.reset()
+        self.image_capture.attach()
+        self.recorder.attach()
+        try:
+            torch.manual_seed(self.seed)
+            raw_action, _ = self.policy.get_action(parsed_obs)
+        finally:
+            self.recorder.detach()
+            self.image_capture.detach()
+        arrays = self.recorder.arrays()
+        n_total = int(arrays["image"].shape[2])
+        self.last = ResolvedAttention(
+            image=arrays.get("image"),
+            text=arrays.get("text"),
+            self_attn=arrays.get("self"),
+            image_layers=self.kinds["image"],
+            text_layers=self.kinds["text"],
+            self_layers=self.kinds["self"],
+            layout=QueryLayout(n_state=1, n_action=self.n_action, n_total=n_total),
+        )
+        self.last_legacy_scores = self.image_capture.mean_scores()
+        maps = self.camera_maps(self.last.scores("image", rows=self.rows), n_cameras)
+        return maps, parse_action_gr00t(raw_action)
+
+    def camera_maps(self, scores: np.ndarray, n_cameras: int) -> list[np.ndarray] | None:
+        return self.image_capture.per_camera_maps(scores, n_cameras)
+
+    def language_tokens(self, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        return self.text_helper.language_tokens(scores)
+
+    def close(self) -> None:
+        self.recorder.detach()
+        self.image_capture.detach()
+
+
+# -- Shared gradient-capable inference path --------------------------------------------
+
+
+@dataclass
+class _PreparedInputs:
+    backbone_inputs: dict[str, Any]
+    action_inputs: Any
+    states: list[dict[str, np.ndarray]]
+    grid: np.ndarray
+
+
+class _ActionHeadPipeline:
+    """Steps 1-6 of ``Gr00tPolicy._get_action`` with gradients allowed — the same bypass of
+    ``torch.inference_mode`` / ``@torch.no_grad`` that ``GradCAMBackend`` uses, factored out so
+    several backends can reuse it without ``GradCAMBackend`` being changed.
+
+    ``target()`` is ``sum(action_pred**2)`` over the *decoded* region only — the first
+    ``len(action.delta_indices)`` rows and the real action dims. ``GradCAMBackend`` sums the
+    whole padded ``(action_horizon, max_action_dim)`` tensor, which also differentiates the
+    padding rows/dims the training loss masks out.
+    """
+
+    def __init__(self, policy: Gr00tPolicy, denoise_steps: int | None = None, seed: int = 0):
+        self.policy = policy
+        self.seed = seed
+        self.denoise_steps = denoise_steps
+        self.action_head = policy.model.action_head
+        fn = type(self.action_head).get_action_with_features
+        if not hasattr(fn, "__wrapped__"):
+            raise RuntimeError(
+                "action_head.get_action_with_features has no __wrapped__; its @torch.no_grad() "
+                "cannot be bypassed, so gradient-based methods are unavailable."
+            )
+        self._get_action_nograd_free = fn.__wrapped__
+        self.n_action = len(policy.modality_configs["action"].delta_indices)
+        tag = policy.embodiment_tag.value
+        norm = policy.processor.state_action_processor.norm_params[tag]["action"]
+        self.action_dim = sum(
+            int(norm[k]["dim"].item()) for k in policy.modality_configs["action"].modality_keys
+        )
+
+    def prepare(self, parsed_obs: dict[str, Any]) -> _PreparedInputs:
+        policy = self.policy
+        processed, states = [], []
+        for o in policy._unbatch_observation(parsed_obs):
+            d = policy._to_vla_step_data(o)
+            states.append(d.states)
+            processed.append(
+                policy.processor([{"type": MessageType.EPISODE_STEP.value, "content": d}])
+            )
+        collated = _rec_to_dtype(policy.collate_fn(processed), dtype=torch.bfloat16)
+        model_inputs = collated["inputs"] if "inputs" in collated else collated
+        backbone_inputs, action_inputs = policy.model.prepare_input(model_inputs)
+        grid = backbone_inputs["image_grid_thw"].detach().cpu().numpy()
+        return _PreparedInputs(dict(backbone_inputs), action_inputs, states, grid)
+
+    def run(
+        self,
+        prep: _PreparedInputs,
+        pixel_values: torch.Tensor | None = None,
+        grad: bool = True,
+        backbone_grad: bool = False,
+        on_backbone_out=None,
+    ) -> tuple[torch.Tensor, Any]:
+        """Backbone + denoising loop -> ``(action_pred, backbone_out)``. ``backbone_grad=False``
+        runs the VLM under ``no_grad`` (cheaper when nothing upstream of the action head needs a
+        gradient); ``on_backbone_out`` may modify ``backbone_out`` in place before the head."""
+        ah = self.action_head
+        inputs = dict(prep.backbone_inputs)
+        if pixel_values is not None:
+            inputs["pixel_values"] = pixel_values
+        orig_steps = ah.num_inference_timesteps
+        if self.denoise_steps is not None:
+            ah.num_inference_timesteps = self.denoise_steps
+        try:
+            torch.manual_seed(self.seed)
+            with torch.set_grad_enabled(grad):
+                with torch.set_grad_enabled(grad and backbone_grad):
+                    backbone_out = self.policy.model.backbone(inputs)
+                if on_backbone_out is not None:
+                    on_backbone_out(backbone_out)
+                feats = ah._encode_features(backbone_out, prep.action_inputs)
+                out = self._get_action_nograd_free(
+                    ah,
+                    feats.backbone_features,
+                    feats.state_features,
+                    prep.action_inputs.embodiment_id,
+                    backbone_out,
+                    prep.action_inputs,
+                    None,
+                )
+        finally:
+            ah.num_inference_timesteps = orig_steps
+        return out["action_pred"], backbone_out
+
+    def valid(self, action_pred: torch.Tensor) -> torch.Tensor:
+        return action_pred[:, : self.n_action, : self.action_dim].float()
+
+    def target(self, action_pred: torch.Tensor) -> torch.Tensor:
+        return (self.valid(action_pred) ** 2).sum()
+
+    def decode(self, action_pred: torch.Tensor, prep: _PreparedInputs) -> dict[str, Any]:
+        policy = self.policy
+        normalized = action_pred.detach().float().cpu().numpy()
+        batched_states = {
+            k: np.stack([s[k] for s in prep.states], axis=0)
+            for k in policy.modality_configs["state"].modality_keys
+        }
+        unnorm = policy.processor.decode_action(normalized, policy.embodiment_tag, batched_states)
+        return parse_action_gr00t({k: v.astype(np.float32) for k, v in unnorm.items()})
+
+
+def _free_cuda() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# -- 2. Encoder-decoder relevance propagation ------------------------------------------
+
+
+class _ProbsRecordingProcessor:
+    """Stand-in for diffusers' ``AttnProcessor2_0`` (identical steps) that computes
+    ``softmax(QKᵀ/√d)`` explicitly instead of via SDPA, so the probabilities are a real autograd
+    node whose ``.grad`` can be read after ``backward()``. Installed temporarily with
+    ``Attention.set_processor`` and restored afterwards — a runtime swap, not a model change.
+    Softmax runs in float32, so outputs can differ from the bf16 SDPA kernel at rounding level.
+    """
+
+    def __init__(self, sink, tag_fn):
+        self.sink = sink
+        self.tag_fn = tag_fn
+
+    def __call__(
+        self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, temb=None,
+        *args, **kwargs,
+    ):
+        residual = hidden_states
+        if attn.spatial_norm is not None:
+            hidden_states = attn.spatial_norm(hidden_states, temb)
+        batch_size, sequence_length, _ = (
+            hidden_states.shape if encoder_hidden_states is None else encoder_hidden_states.shape
+        )
+        if attention_mask is not None:
+            attention_mask = attn.prepare_attention_mask(
+                attention_mask, sequence_length, batch_size
+            )
+            attention_mask = attention_mask.view(
+                batch_size, attn.heads, -1, attention_mask.shape[-1]
+            )
+        if attn.group_norm is not None:
+            hidden_states = attn.group_norm(hidden_states.transpose(1, 2)).transpose(1, 2)
+        query = attn.to_q(hidden_states)
+        if encoder_hidden_states is None:
+            encoder_hidden_states = hidden_states
+        elif attn.norm_cross:
+            encoder_hidden_states = attn.norm_encoder_hidden_states(encoder_hidden_states)
+        key = attn.to_k(encoder_hidden_states)
+        value = attn.to_v(encoder_hidden_states)
+        head_dim = key.shape[-1] // attn.heads
+        query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+        key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+        value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+        if attn.norm_q is not None:
+            query = attn.norm_q(query)
+        if attn.norm_k is not None:
+            key = attn.norm_k(key)
+
+        logits = torch.matmul(query.float(), key.float().transpose(-1, -2)) / math.sqrt(head_dim)
+        if attention_mask is not None:
+            if attention_mask.dtype == torch.bool:
+                logits = logits.masked_fill(~attention_mask, torch.finfo(logits.dtype).min)
+            else:
+                logits = logits + attention_mask.float()
+        probs = torch.softmax(logits, dim=-1)
+        if probs.requires_grad:
+            probs.retain_grad()
+        self.sink[self.tag_fn()] = probs
+
+        hidden_states = torch.matmul(probs, value.float()).to(query.dtype)
+        hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
+        hidden_states = attn.to_out[0](hidden_states)
+        hidden_states = attn.to_out[1](hidden_states)
+        if attn.residual_connection:
+            hidden_states = hidden_states + residual
+        return hidden_states / attn.rescale_output_factor
+
+
+def _relevance_cam(probs: torch.Tensor, grad: torch.Tensor | None) -> torch.Tensor:
+    """Chefer et al. rule 5 (``avg_heads``): ``mean_heads((∇A ⊙ A)⁺)``; raw ``mean_heads(A)``
+    when ``grad`` is None (gradient-free rollout variant)."""
+    if grad is None:
+        return probs.mean(dim=1)[0]
+    return (grad * probs).clamp(min=0).mean(dim=1)[0]
+
+
+def _handle_residual(r: torch.Tensor) -> torch.Tensor:
+    """Chefer et al. eq. 8-9 (``handle_residual``): row-normalize ``R - I``, add ``I`` back."""
+    eye = torch.eye(r.shape[-1], device=r.device, dtype=r.dtype)
+    rh = r - eye
+    rh = torch.nan_to_num(rh / rh.sum(dim=-1, keepdim=True), nan=0.0, posinf=0.0, neginf=0.0)
+    return rh + eye
+
+
+@dataclass
+class RelevanceResult:
+    """Output of :class:`RelevanceBackend`. ``r_as`` is ``(n_denoise_steps, Q, S)`` relevance of
+    each query row for each backbone token; ``r_aa`` is ``(n_denoise_steps, Q, Q)``; ``r_ss`` is
+    the encoder's ``(S, S)``. ``image_mask`` marks image tokens within ``S``."""
+
+    r_as: np.ndarray
+    r_aa: np.ndarray
+    r_ss: np.ndarray
+    image_mask: np.ndarray
+    layout: QueryLayout
+    mode: str
+
+    def scores(self, rows: str = "action", step: int | None = None) -> np.ndarray:
+        r = self.r_as if step is None else self.r_as[step : step + 1]
+        return r[:, self.layout.rows(rows)].mean(axis=(0, 1))
+
+    def modality_share(self, rows: str = "action") -> dict[str, float]:
+        """Image vs. non-image (language/template) share of relevance. Unlike raw attention,
+        relevance is propagated onto one shared source sequence, so this split is meaningful."""
+        s = self.scores(rows)
+        total = float(s.sum())
+        img = float(s[self.image_mask].sum())
+        return {"image": img / total if total > 0 else 0.0,
+                "language": (total - img) / total if total > 0 else 0.0}
+
+    def state_share(self) -> float:
+        """Off-diagonal share of decoded-action-row self-relevance ``R_aa`` that sits on the state
+        token — how much the action tokens' relevance flows through the state token."""
+        r = self.r_aa.mean(axis=0)
+        rows = r[self.layout.rows("action")]
+        off = rows.copy()
+        a = self.layout.rows("action")
+        off[np.arange(off.shape[0]), np.arange(a.start, a.stop)] = 0.0
+        total = float(off.sum())
+        return float(off[:, self.layout.rows("state")].sum() / total) if total > 0 else 0.0
+
+
+class RelevanceBackend(SaliencyBackend):
+    """Encoder-decoder relevance propagation over ``vl_self_attention`` (encoder, S×S) and the DiT
+    (decoder: query self-attention + query->backbone cross-attention), following the DETR
+    generator of Chefer, Gur & Wolf (ICCV 2021, ``Transformer-MM-Explainability``):
+
+        encoder self-attn:  R_ss += Ā · R_ss
+        DiT self-attn:      R_aa += Ā · R_aa ;   R_as += Ā · R_as
+        DiT cross-attn:     R_as += R̄_aaᵀ · Ā · R̄_ss          (R̄ = handle_residual(R))
+
+    ``mode="grad_attn"`` uses ``Ā = mean_heads((∇A ⊙ A)⁺)`` with ``∇`` from one backward pass of
+    the decoded-region target (``_ActionHeadPipeline.target``); ``mode="attn"`` uses raw
+    ``mean_heads(A)`` and needs no backward pass (gradient-free rollout over the same structure).
+
+    Each DiT call of the Euler loop is propagated separately (``RelevanceResult.r_as[step]``);
+    the dependency of step t+1 on step t's actions is not chained. The Qwen LLM/vision layers that
+    produced the backbone features are not part of the propagation (no attention probabilities
+    with gradients are available there), so ``R_ss`` covers only ``vl_self_attention``.
+    """
+
+    default_map_shape = (8, 8)
+
+    def __init__(
+        self,
+        policy: Gr00tPolicy,
+        mode: str = "grad_attn",
+        seed: int = 0,
+        denoise_steps: int | None = None,
+        rows: str = "action",
+    ):
+        if mode not in {"grad_attn", "attn"}:
+            raise ValueError(f"mode must be 'grad_attn' or 'attn', got {mode!r}")
+        self.policy = policy
+        self.mode = mode
+        self.rows = rows
+        self.pipe = _ActionHeadPipeline(policy, denoise_steps, seed)
+        self.image_helper, self.text_helper = _token_maps_helpers(policy)
+        self.dit = self.image_helper.dit
+        self.kinds = _dit_layer_kinds(self.dit)
+        vsa = getattr(policy.model.action_head, "vl_self_attention", None)
+        self.encoder_blocks = list(getattr(vsa, "transformer_blocks", []))
+        self.last: RelevanceResult | None = None
+        self.last_action_pred: torch.Tensor | None = None
+
+    def compute(self, parsed_obs, n_cameras):
+        prep = self.pipe.prepare(parsed_obs)
+        records: dict[tuple, torch.Tensor] = {}
+        state = {"step": -1}
+        swapped = []
+
+        def install(attn, tag_fn):
+            swapped.append((attn, attn.processor))
+            attn.set_processor(_ProbsRecordingProcessor(records, tag_fn))
+
+        for i, blk in enumerate(self.encoder_blocks):
+            install(blk.attn1, lambda i=i: ("enc", i))
+        for j, blk in enumerate(self.dit.transformer_blocks):
+            install(blk.attn1, lambda j=j: ("dec", state["step"], j))
+
+        def count_step(_m, _a, _k):
+            state["step"] += 1
+
+        step_hook = self.dit.register_forward_pre_hook(count_step, with_kwargs=True)
+        use_grad = self.mode == "grad_attn"
+
+        def features_need_grad(backbone_out):
+            backbone_out["backbone_features"] = (
+                backbone_out["backbone_features"].detach().requires_grad_(use_grad)
+            )
+
+        try:
+            action_pred, backbone_out = self.pipe.run(
+                prep, grad=use_grad, backbone_grad=False, on_backbone_out=features_need_grad
+            )
+            if use_grad:
+                self.pipe.target(action_pred).backward()
+        finally:
+            step_hook.remove()
+            for attn, proc in swapped:
+                attn.set_processor(proc)
+
+        with torch.no_grad():
+            self.last = self._propagate(records, state["step"] + 1, backbone_out)
+        self.image_helper.image_mask = backbone_out["image_mask"].detach()
+        self.image_helper.image_grid_thw = torch.as_tensor(prep.grid)
+        self.image_helper.input_ids = prep.backbone_inputs["input_ids"].detach()
+        self.last_action_pred = action_pred.detach()
+        action_chunk = self.pipe.decode(action_pred, prep)
+        maps = self.camera_maps(self.last.scores(self.rows), n_cameras)
+        del records, action_pred, backbone_out
+        _free_cuda()
+        return maps, action_chunk
+
+    def _propagate(self, records, n_steps: int, backbone_out) -> RelevanceResult:
+        def cam(tag):
+            p = records[tag]
+            return _relevance_cam(p.detach(), None if p.grad is None else p.grad.detach())
+
+        enc = sorted(k for k in records if k[0] == "enc")
+        any_dec = next(v for k, v in records.items() if k[0] == "dec")
+        n_q, n_s = any_dec.shape[-2], int(backbone_out["backbone_features"].shape[1])
+        device = any_dec.device
+
+        r_ss = torch.eye(n_s, device=device)
+        for tag in enc:
+            r_ss = r_ss + cam(tag) @ r_ss
+        r_ss_bar = _handle_residual(r_ss)
+
+        r_as_steps, r_aa_steps = [], []
+        for step in range(n_steps):
+            r_aa = torch.eye(n_q, device=device)
+            r_as = torch.zeros(n_q, n_s, device=device)
+            for j in range(len(self.dit.transformer_blocks)):
+                a = cam(("dec", step, j))
+                if j in self.kinds["self"]:
+                    r_as = r_as + a @ r_as
+                    r_aa = r_aa + a @ r_aa
+                else:
+                    r_as = r_as + _handle_residual(r_aa).T @ a @ r_ss_bar
+            r_as_steps.append(r_as.cpu().numpy())
+            r_aa_steps.append(r_aa.cpu().numpy())
+
+        return RelevanceResult(
+            r_as=np.stack(r_as_steps).astype(np.float32),
+            r_aa=np.stack(r_aa_steps).astype(np.float32),
+            r_ss=r_ss.cpu().numpy().astype(np.float32),
+            image_mask=backbone_out["image_mask"][0].detach().cpu().numpy().astype(bool),
+            layout=QueryLayout(n_state=1, n_action=self.pipe.n_action, n_total=n_q),
+            mode=self.mode,
+        )
+
+    def camera_maps(self, scores: np.ndarray, n_cameras: int) -> list[np.ndarray] | None:
+        return self.image_helper.per_camera_maps(scores, n_cameras)
+
+    def language_tokens(self, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        return self.text_helper.language_tokens(scores)
+
+
+# -- 3. Grad-CAM at a vision-tower layer -----------------------------------------------
+
+
+class FeatureGradCAMBackend(SaliencyBackend):
+    """Grad-CAM (Selvaraju et al. 2017) on the output of one Qwen3-VL vision-tower block, i.e. at
+    feature-map level rather than ``pixel_values`` (which is what ``GradCAMBackend`` really is:
+    vanilla gradient / Gradient×Input).
+
+    For block output ``A`` (one row per patch, merge-aware order) and the decoded-region target
+    ``f``: per camera, ``α_c = mean_patches(∂f/∂A[:, c])`` and ``map = ReLU(Σ_c α_c · A[:, c])``,
+    scattered onto the camera's patch grid (e.g. 16x16 — finer than the 8x8 attention grid,
+    because the vision tower runs before the 2x2 spatial merge).
+
+    The hooked block's output is replaced by a detached leaf that requires grad, so nothing
+    upstream of it is differentiated. Caveat: Qwen3-VL also feeds intermediate blocks
+    (``deepstack_visual_indexes``) into the LLM; for a block after those taps, their path is not
+    part of this gradient. ``last_info`` records which taps precede the hooked block.
+    """
+
+    default_map_shape = (16, 16)
+
+    def __init__(
+        self,
+        policy: Gr00tPolicy,
+        layer_index: int = -1,
+        seed: int = 0,
+        denoise_steps: int | None = None,
+    ):
+        self.policy = policy
+        self.pipe = _ActionHeadPipeline(policy, denoise_steps, seed)
+        visual = policy.model.backbone.model.visual
+        self.blocks = visual.blocks
+        self.layer_index = layer_index % len(self.blocks)
+        vcfg = policy.model.backbone.model.config.vision_config
+        self.merge = int(getattr(vcfg, "spatial_merge_size", 2) or 2)
+        self.deepstack_indexes = [int(i) for i in getattr(visual, "deepstack_visual_indexes", [])]
+        self.last_info: dict[str, Any] = {}
+        self.last_signed_maps: list[np.ndarray] | None = None
+
+    def compute(self, parsed_obs, n_cameras):
+        prep = self.pipe.prepare(parsed_obs)
+        store: dict[str, torch.Tensor] = {}
+
+        def hook(_module, _inputs, output):
+            t = output[0] if isinstance(output, tuple) else output
+            leaf = t.detach().requires_grad_(True)
+            store["act"] = leaf
+            return (leaf, *output[1:]) if isinstance(output, tuple) else leaf
+
+        handle = self.blocks[self.layer_index].register_forward_hook(hook)
+        try:
+            action_pred, _ = self.pipe.run(prep, grad=True, backbone_grad=True)
+            self.pipe.target(action_pred).backward()
+        finally:
+            handle.remove()
+
+        act = store["act"].detach().float()
+        grad = store["act"].grad
+        if grad is None or not torch.isfinite(grad).all():
+            raise RuntimeError("no finite gradient reached the hooked vision block")
+        grad = grad.float()
+
+        maps, signed = [], []
+        for start, end, t, gh, gw in _camera_patch_ranges(prep.grid, n_cameras):
+            a, g = act[start:end], grad[start:end]
+            weights = g.mean(dim=0)
+            raw = (a @ weights).cpu().numpy()
+            signed.append(_scatter_patch_values(raw, t, gh, gw, self.merge))
+            maps.append(np.maximum(signed[-1], 0.0))
+        self.last_signed_maps = signed
+        self.last_info = {
+            "layer_index": self.layer_index,
+            "n_blocks": len(self.blocks),
+            "deepstack_taps_before_layer": [i for i in self.deepstack_indexes if i < self.layer_index],
+        }
+        action_chunk = self.pipe.decode(action_pred, prep)
+        del store, action_pred
+        _free_cuda()
+        return maps, action_chunk
+
+
+# -- 4. Integrated Gradients -----------------------------------------------------------
+
+
+class IntegratedGradientsBackend(SaliencyBackend):
+    """Integrated Gradients (Sundararajan, Taly & Yan 2017) on ``pixel_values``:
+    ``IG = (x - x') ⊙ mean_k ∇f(x' + α_k (x - x'))`` with midpoint ``α_k = (k + ½)/M``.
+
+    Baselines ``x'`` (in the processor's normalized pixel space): ``"zeros"`` = the per-channel
+    mean colour; ``"blur"`` = the same image Gaussian-blurred (``blur_sigma`` px), which keeps the
+    path closer to natural-image statistics (Sturmfels, Lundberg & Lee 2020, Distill). Each of the
+    ``n_steps`` points is a full backward pass through the VLM and the denoising loop, so this is
+    ``n_steps``× the cost of ``GradCAMBackend`` — meant for spot checks.
+
+    Completeness (``Σ IG = f(x) - f(x')``) is checked every call and stored in
+    ``last_completeness``. **Read ``rel_error`` before using a map.** On
+    ``080926_GraspCube_Discrete_Clear_400/checkpoint-30000`` it did not shrink with ``n_steps``
+    (zeros: 1.2 / 18 / 1.3 at 8 / 32 / 64 steps; blur: 0.07-0.1 at 64 but 0.75 at 256), in bf16,
+    fp32, and fp32 with TF32 off. Autograd matched central finite differences at α=0.9, so the
+    gradients are right; ``f`` along the path is just rough at many scales (finite-difference
+    slopes at α=0.5 swing between -1.6 and +1.3 as the step shrinks), and a Riemann sum of such a
+    derivative converges slowly and erratically. Maps returned for rendering are
+    ``|per-patch Σ IG|``; the signed maps are in ``last_signed_maps``.
+    """
+
+    default_map_shape = (16, 16)
+
+    def __init__(
+        self,
+        policy: Gr00tPolicy,
+        n_steps: int = 16,
+        seed: int = 0,
+        denoise_steps: int | None = None,
+        baseline: str = "zeros",
+        blur_sigma: float = 16.0,
+    ):
+        if baseline not in {"zeros", "blur"}:
+            raise ValueError(f"baseline must be 'zeros' or 'blur', got {baseline!r}")
+        self.policy = policy
+        self.n_steps = n_steps
+        self.baseline = baseline
+        self.blur_sigma = blur_sigma
+        self.pipe = _ActionHeadPipeline(policy, denoise_steps, seed)
+        vcfg = policy.model.backbone.model.config.vision_config
+        self.merge = int(getattr(vcfg, "spatial_merge_size", 2) or 2)
+        img_proc = GradCAMBackend._find_image_processor(policy)
+        self.patch = int(getattr(img_proc, "patch_size", 16) or 16)
+        self.temporal = int(getattr(img_proc, "temporal_patch_size", 2) or 2)
+        self.last_completeness: dict[str, float] = {}
+        self.last_signed_maps: list[np.ndarray] | None = None
+
+    def _f(self, prep, pv) -> tuple[float, torch.Tensor]:
+        action_pred, _ = self.pipe.run(prep, pixel_values=pv, grad=False)
+        return float(self.pipe.target(action_pred)), action_pred
+
+    def _blurred(self, x: torch.Tensor, grid: np.ndarray) -> torch.Tensor:
+        """Unpatchify each camera (merge-aware order), blur every channel/temporal slice,
+        re-patchify."""
+        p, tp = self.patch, self.temporal
+        xs = x.detach().float().cpu().numpy().copy()
+        for s, e, t, gh, gw in _camera_patch_ranges(grid, len(grid)):
+            pos = _merge_aware_positions(t, gh, gw, self.merge)
+            patches = xs[s:e].reshape(e - s, 3, tp, p, p)
+            canvas = np.zeros((3, tp, gh * p, gw * p), np.float32)
+            for i, (r, c) in enumerate(pos):
+                canvas[:, :, r * p : (r + 1) * p, c * p : (c + 1) * p] = patches[i]
+            for ch in range(3):
+                for k in range(tp):
+                    canvas[ch, k] = cv2.GaussianBlur(canvas[ch, k], (0, 0), self.blur_sigma)
+            for i, (r, c) in enumerate(pos):
+                patches[i] = canvas[:, :, r * p : (r + 1) * p, c * p : (c + 1) * p]
+            xs[s:e] = patches.reshape(e - s, -1)
+        return torch.as_tensor(xs, device=x.device).to(x.dtype)
+
+    def compute(self, parsed_obs, n_cameras):
+        prep = self.pipe.prepare(parsed_obs)
+        x = prep.backbone_inputs["pixel_values"].detach()
+        baseline = (
+            torch.zeros_like(x) if self.baseline == "zeros" else self._blurred(x, prep.grid)
+        )
+        total = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+        for k in range(self.n_steps):
+            alpha = (k + 0.5) / self.n_steps
+            xk = (baseline + alpha * (x - baseline)).detach().requires_grad_(True)
+            action_pred, _ = self.pipe.run(prep, pixel_values=xk, grad=True, backbone_grad=True)
+            (g,) = torch.autograd.grad(self.pipe.target(action_pred), xk)
+            total += g.float()
+            del action_pred, g, xk
+            _free_cuda()
+        attributions = (x.float() - baseline.float()) * (total / self.n_steps)
+
+        f_x, action_pred = self._f(prep, x)
+        f_base, _ = self._f(prep, baseline)
+        attr_sum = float(attributions.sum())
+        delta = f_x - f_base
+        self.last_completeness = {
+            "sum_attributions": attr_sum,
+            "f_x": f_x,
+            "f_baseline": f_base,
+            "delta": delta,
+            "rel_error": abs(attr_sum - delta) / max(abs(delta), 1e-12),
+        }
+
+        per_patch = attributions.sum(dim=-1).cpu().numpy()
+        signed = [
+            _scatter_patch_values(per_patch[s:e], t, gh, gw, self.merge)
+            for s, e, t, gh, gw in _camera_patch_ranges(prep.grid, n_cameras)
+        ]
+        self.last_signed_maps = signed
+        action_chunk = self.pipe.decode(action_pred, prep)
+        _free_cuda()
+        return [np.abs(m) for m in signed], action_chunk
+
+
+# -- 5. Erasure / occlusion faithfulness probe -----------------------------------------
+
+
+class OcclusionProbe:
+    """Erasure test: set chosen vision patches to the IG baseline (0 in normalized pixel space,
+    the per-channel mean colour) and measure how far the decoded-region normalized action chunk
+    moves. Compare occluding a method's top cells against equal-area random cells — the
+    deletion idea of Petsiuk et al. (RISE, 2018) and the erasure test of Serrano & Smith (2019).
+
+    Usage::
+
+        probe = OcclusionProbe(policy)
+        probe.set_observation(parsed_obs)
+        delta = probe.action_delta({cam_idx: bool_mask})   # mask on the token or patch grid
+    """
+
+    def __init__(self, policy: Gr00tPolicy, seed: int = 0, denoise_steps: int | None = None):
+        self.pipe = _ActionHeadPipeline(policy, denoise_steps, seed)
+        vcfg = policy.model.backbone.model.config.vision_config
+        self.merge = int(getattr(vcfg, "spatial_merge_size", 2) or 2)
+        self._prep: _PreparedInputs | None = None
+        self._reference: torch.Tensor | None = None
+
+    def set_observation(self, parsed_obs: dict[str, Any]) -> np.ndarray:
+        """Cache the inputs and the unoccluded prediction; returns the normalized chunk."""
+        self._prep = self.pipe.prepare(parsed_obs)
+        action_pred, _ = self.pipe.run(self._prep, grad=False)
+        self._reference = self.pipe.valid(action_pred)
+        return self._reference.cpu().numpy()[0]
+
+    def grid_shapes(self, level: str = "token") -> list[tuple[int, int]]:
+        """Per-camera ``(rows, cols)`` of the token grid (post-merge, matches attention maps) or
+        the patch grid (pre-merge, matches Grad-CAM / IG maps)."""
+        f = self.merge if level == "token" else 1
+        return [(int(g[1]) // f, int(g[2]) // f) for g in self._prep.grid]
+
+    def occluded_pixel_values(self, cell_masks: dict[int, np.ndarray]) -> torch.Tensor:
+        pv = self._prep.backbone_inputs["pixel_values"].detach().clone()
+        ranges = _camera_patch_ranges(self._prep.grid, len(self._prep.grid))
+        for cam, mask in cell_masks.items():
+            start, end, t, gh, gw = ranges[cam]
+            mask = np.asarray(mask, dtype=bool)
+            if gh % mask.shape[0] or gw % mask.shape[1]:
+                raise ValueError(f"mask {mask.shape} does not tile the {gh}x{gw} patch grid")
+            fr, fc = gh // mask.shape[0], gw // mask.shape[1]
+            pos = _merge_aware_positions(t, gh, gw, self.merge)
+            hit = mask[pos[:, 0] // fr, pos[:, 1] // fc]
+            rows = torch.as_tensor(np.nonzero(hit)[0] + start, device=pv.device)
+            pv[rows] = 0
+        return pv
+
+    def action_delta(self, cell_masks: dict[int, np.ndarray]) -> float:
+        """Mean squared change of the decoded-region normalized action chunk."""
+        if self._prep is None:
+            raise RuntimeError("call set_observation() first")
+        action_pred, _ = self.pipe.run(
+            self._prep, pixel_values=self.occluded_pixel_values(cell_masks), grad=False
+        )
+        return float(((self.pipe.valid(action_pred) - self._reference) ** 2).mean())
+
+
+# --------------------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------------------
 
@@ -963,7 +1948,8 @@ class ArgsConfig:
     saliency: str = "attention"
     """'attention' = DiT action->image cross-attention (forward-only, 8x8 per camera).
     'gradcam' = gradient of the predicted action chunk w.r.t. pixel_values (needs a backward
-    pass, much heavier, but resolves at the vision input grid — typically 256x256)."""
+    pass, much heavier, but resolves at the vision input grid — typically 256x256).
+    Extended: 'resolved', 'relevance', 'feature_gradcam', 'ig' (see module docstring)."""
 
     layers: list[int] | None = None
     """attention only: image cross-attention block indices to average. Default: all of them."""
@@ -994,6 +1980,20 @@ class ArgsConfig:
     """gradcam only: also write the image rebuilt from pixel_values at step 0. A coherent
     photo proves the merge-aware patch de-permutation is right; a block-shuffled mess proves
     it is wrong."""
+
+    rows: str = "action"
+    """resolved/relevance only: query rows to visualize — 'action' (decoded horizon), 'state',
+    'padding', 'action+padding' or 'all' (= what --saliency attention averages)."""
+
+    relevance_mode: str = "grad_attn"
+    """relevance only: 'grad_attn' (Chefer et al. 2021, attention x gradient, one backward pass)
+    or 'attn' (same propagation with raw attention, forward-only)."""
+
+    vision_layer: int = -1
+    """feature_gradcam only: vision-tower block whose output is used (negative = from the end)."""
+
+    ig_steps: int = 16
+    """ig only: interpolation points (each is a full backward pass)."""
 
     alpha: float = 0.5
     """Heatmap opacity, 0-1."""
@@ -1039,8 +2039,9 @@ def main(cfg: ArgsConfig) -> None:
     )
     logging.info(f"Dataset length: {len(dataset)}")
 
-    if cfg.saliency not in {"attention", "gradcam"}:
-        raise ValueError(f"--saliency must be 'attention' or 'gradcam', got {cfg.saliency!r}")
+    choices = {"attention", "gradcam", "resolved", "relevance", "feature_gradcam", "ig"}
+    if cfg.saliency not in choices:
+        raise ValueError(f"--saliency must be one of {sorted(choices)}, got {cfg.saliency!r}")
 
     if cfg.saliency == "attention":
         backend: SaliencyBackend = AttentionBackend(policy, cfg.layers, seed=cfg.seed)
@@ -1048,6 +2049,25 @@ def main(cfg: ArgsConfig) -> None:
             f"Saliency: attention | image cross-attention layers available "
             f"{backend.image_layers}; using {backend.layers}"
         )
+    elif cfg.saliency == "resolved":
+        backend = ResolvedAttentionBackend(policy, seed=cfg.seed, rows=cfg.rows)
+        logging.info(f"Saliency: resolved attention | rows={cfg.rows}")
+    elif cfg.saliency == "relevance":
+        backend = RelevanceBackend(
+            policy, mode=cfg.relevance_mode, seed=cfg.seed,
+            denoise_steps=cfg.denoise_steps, rows=cfg.rows,
+        )
+        logging.info(f"Saliency: relevance | mode={cfg.relevance_mode} rows={cfg.rows}")
+    elif cfg.saliency == "feature_gradcam":
+        backend = FeatureGradCAMBackend(
+            policy, layer_index=cfg.vision_layer, seed=cfg.seed, denoise_steps=cfg.denoise_steps
+        )
+        logging.info(f"Saliency: feature Grad-CAM | vision block {backend.layer_index}")
+    elif cfg.saliency == "ig":
+        backend = IntegratedGradientsBackend(
+            policy, n_steps=cfg.ig_steps, seed=cfg.seed, denoise_steps=cfg.denoise_steps
+        )
+        logging.info(f"Saliency: integrated gradients | steps={cfg.ig_steps}")
     else:
         backend = GradCAMBackend(
             policy,
