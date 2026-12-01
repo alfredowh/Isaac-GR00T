@@ -40,6 +40,31 @@ def load_modality_config(modality_config_path: str):
         raise FileNotFoundError(f"Modality config path does not exist: {modality_config_path}")
 
 
+def build_dataset_specs(
+    dataset_paths: list[str], embodiment_tag: str, mix_ratios: list[float] | None = None
+) -> list[dict]:
+    """Dataset specs for the data config.
+
+    Without mix_ratios all paths share one spec, so the factory weights them by size.
+    With mix_ratios each path gets its own spec; inside a one-path spec the factory's
+    relative length is 1, so mix_ratio alone sets the dataset's expected share of samples.
+    """
+    if mix_ratios is None:
+        return [
+            {"dataset_paths": dataset_paths, "mix_ratio": 1.0, "embodiment_tag": embodiment_tag}
+        ]
+    if len(mix_ratios) != len(dataset_paths):
+        raise ValueError(
+            f"--dataset-mix-ratios has {len(mix_ratios)} values for {len(dataset_paths)} dataset paths"
+        )
+    if any(r <= 0 for r in mix_ratios):
+        raise ValueError(f"--dataset-mix-ratios must all be > 0, got {mix_ratios}")
+    return [
+        {"dataset_paths": [path], "mix_ratio": float(ratio), "embodiment_tag": embodiment_tag}
+        for path, ratio in zip(dataset_paths, mix_ratios)
+    ]
+
+
 if __name__ == "__main__":
     # Set LOGURU_LEVEL environment variable if not already set (default: INFO)
     if "LOGURU_LEVEL" not in os.environ:
@@ -61,13 +86,9 @@ if __name__ == "__main__":
         {
             "data": {
                 "download_cache": False,
-                "datasets": [
-                    {
-                        "dataset_paths": dataset_paths,
-                        "mix_ratio": 1.0,
-                        "embodiment_tag": embodiment_tag,
-                    }
-                ],
+                "datasets": build_dataset_specs(
+                    dataset_paths, embodiment_tag, ft_config.dataset_mix_ratios
+                ),
             }
         }
     )

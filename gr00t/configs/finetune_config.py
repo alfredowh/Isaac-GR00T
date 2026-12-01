@@ -39,6 +39,12 @@ class FinetuneConfig:
     embodiment_tag: str
     """Embodiment tag (name or value, case-insensitive). See EmbodimentTag for known tags."""
 
+    dataset_mix_ratios: list[float] | None = None
+    """One sampling weight per entry in dataset_path (same order). When set, each path becomes
+    its own dataset spec with that mix_ratio, so the weights are the expected share of training
+    samples per dataset (e.g. 0.7 0.3 -> 70 % / 30 %), independent of dataset size. When None,
+    all paths share one spec and are sampled in proportion to their size."""
+
     modality_config_path: str | None = None
     """
     Path to a Python file defining the modality configuration for the given embodiment. 
