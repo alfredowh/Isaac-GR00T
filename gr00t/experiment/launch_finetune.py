@@ -17,6 +17,7 @@
 # This script tries to provide a similar user experience as current OSS.
 
 import json
+import math
 import os
 from pathlib import Path
 import torch
@@ -56,20 +57,34 @@ if __name__ == "__main__":
         load_modality_config(ft_config.modality_config_path)
 
     dataset_paths = [path for path in ft_config.dataset_path.split(os.pathsep) if path]
+    ratios = ft_config.dataset_mix_ratios
+    if ratios is None:
+        datasets = [
+            {"dataset_paths": dataset_paths, "mix_ratio": 1.0, "embodiment_tag": embodiment_tag}
+        ]
+    else:
+        if ft_config.ds_weights_alpha is not None:
+            raise ValueError("--dataset-mix-ratios cannot be combined with --ds-weights-alpha")
+        if not dataset_paths or len(ratios) != len(dataset_paths):
+            raise ValueError("--dataset-mix-ratios requires one weight per dataset path")
+        total_ratio = sum(ratios)
+        if not math.isfinite(total_ratio) or any(
+            not math.isfinite(ratio) or ratio <= 0 for ratio in ratios
+        ):
+            raise ValueError("--dataset-mix-ratios weights must be positive with a finite sum")
+        # The factory weights paths within a spec by size. Use one spec per path
+        # so each configured weight controls that path's share of samples.
+        datasets = [
+            {
+                "dataset_paths": [path],
+                "mix_ratio": ratio / total_ratio,
+                "embodiment_tag": embodiment_tag,
+            }
+            for path, ratio in zip(dataset_paths, ratios)
+        ]
 
     config = get_default_config().load_dict(
-        {
-            "data": {
-                "download_cache": False,
-                "datasets": [
-                    {
-                        "dataset_paths": dataset_paths,
-                        "mix_ratio": 1.0,
-                        "embodiment_tag": embodiment_tag,
-                    }
-                ],
-            }
-        }
+        {"data": {"download_cache": False, "datasets": datasets}}
     )
     config.load_config_path = None
 

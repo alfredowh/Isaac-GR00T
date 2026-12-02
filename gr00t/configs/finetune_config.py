@@ -39,6 +39,10 @@ class FinetuneConfig:
     embodiment_tag: str
     """Embodiment tag (name or value, case-insensitive). See EmbodimentTag for known tags."""
 
+    dataset_mix_ratios: tuple[float, ...] | None = None
+    """Positive relative sampling weights, one per dataset path in the same order.
+    If omitted, dataset paths are weighted by size."""
+
     modality_config_path: str | None = None
     """
     Path to a Python file defining the modality configuration for the given embodiment. 
