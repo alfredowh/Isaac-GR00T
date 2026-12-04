@@ -72,6 +72,42 @@ class PoseAuxHead(nn.Module):
         return self.mlp(features)
 
 
+def stage_target_distribution(
+    stage_idx: torch.Tensor, num_classes: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Turn class indices (B, G, H) with -1 = unknown into target distributions (B, G, K) and
+    weights (B, G). H = 1 gives the one-hot current stage; H > 1 the stage histogram over the
+    chunk ("chunk intent"), counting only known steps. Weight is 0 when no step is known."""
+    idx = stage_idx.round().long()
+    assert int(idx.max()) < num_classes, (
+        f"stage label {int(idx.max())} >= stage_num_classes={num_classes}"
+    )
+    valid = idx >= 0
+    onehot = F.one_hot(idx.clamp_min(0), num_classes).float() * valid.unsqueeze(-1)
+    counts = valid.sum(dim=-1)
+    target = onehot.sum(dim=-2) / counts.clamp_min(1).unsqueeze(-1)
+    return target, (counts > 0).float()
+
+
+def stage_aux_loss(
+    logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Soft cross-entropy for the stage head, averaged over supervised (sample, group) pairs.
+
+    logits/target: (B, G, K) -- target rows are class distributions (one-hot for the current
+    stage, a histogram for chunk intent); weight: (B, G), 0 where the label is unknown.
+    Returns (loss, accuracy); both are 0 when nothing in the batch is supervised.
+    """
+    log_probs = F.log_softmax(logits.float(), dim=-1)
+    ce = -(target.float() * log_probs).sum(dim=-1)  # (B, G)
+    w = weight.float()
+    denom = w.sum().clamp_min(1.0)
+    loss = (ce * w).sum() / denom
+    correct = (logits.argmax(dim=-1) == target.argmax(dim=-1)).float()
+    accuracy = (correct * w).sum() / denom
+    return loss, accuracy
+
+
 class Gr00tN1d7ActionHead(nn.Module):
     """Action head component for flow matching diffusion policy."""
 
@@ -162,6 +198,20 @@ class Gr00tN1d7ActionHead(nn.Module):
                 pose_dim=config.target_pose_dim,
             )
 
+        # Stage-prediction auxiliary head: same pooled features and MLP shape as the pose head,
+        # one logit vector of stage_num_classes per stage group (e.g. per arm).
+        self.predict_stage = getattr(config, "predict_stage", False)
+        self.lambda_stage = getattr(config, "lambda_stage", 0.1)
+        self.stage_num_groups = getattr(config, "stage_num_groups", 2)
+        self.stage_num_classes = getattr(config, "stage_num_classes", 3)
+        if self.predict_stage:
+            self.stage_head = PoseAuxHead(
+                backbone_embedding_dim=config.backbone_embedding_dim,
+                input_embedding_dim=self.input_embedding_dim,
+                hidden_dim=getattr(config, "stage_head_hidden_dim", 512),
+                pose_dim=self.stage_num_groups * self.stage_num_classes,
+            )
+
         self.set_trainable_parameters(
             config.tune_projector, config.tune_diffusion_model, config.tune_vlln
         )
@@ -182,6 +232,8 @@ class Gr00tN1d7ActionHead(nn.Module):
                 self.position_embedding.requires_grad_(False)
             if self.predict_target_pose:
                 self.pose_head.requires_grad_(False)
+            if self.predict_stage:
+                self.stage_head.requires_grad_(False)
         if not tune_diffusion_model:
             self.model.requires_grad_(False)
         if not tune_vlln:
@@ -213,6 +265,8 @@ class Gr00tN1d7ActionHead(nn.Module):
                     self.position_embedding.eval()
                 if self.predict_target_pose:
                     self.pose_head.eval()
+                if self.predict_stage:
+                    self.stage_head.eval()
             if not self.tune_diffusion_model:
                 self.model.eval()
             if not self.tune_vlln:
@@ -347,6 +401,23 @@ class Gr00tN1d7ActionHead(nn.Module):
             pose_loss = F.mse_loss(pred_pose, target_pose)
             output["pose_loss"] = pose_loss
             output["loss"] = output["loss"] + self.lambda_pose * pose_loss
+
+        # Stage auxiliary loss -- like the pose loss, independent of the flow-matching noise.
+        # `stage_target` is present whenever the embodiment configures a `stage_target` modality;
+        # unknown labels (-1) carry weight 0.
+        if self.predict_stage and "stage_target" in action_input:
+            logits = self.stage_head(vl_embeds, vl_attn_mask, state_features)
+            logits = logits.view(-1, self.stage_num_groups, self.stage_num_classes)
+            stage_idx = action_input.stage_target  # (B, G, H) class indices, -1 = unknown
+            assert stage_idx.shape[1] == self.stage_num_groups, (
+                f"stage_target has {stage_idx.shape[1]} keys, the stage head expects "
+                f"stage_num_groups={self.stage_num_groups}"
+            )
+            target, weight = stage_target_distribution(stage_idx, self.stage_num_classes)
+            stage_loss, stage_accuracy = stage_aux_loss(logits, target, weight)
+            output["stage_loss"] = stage_loss
+            output["stage_accuracy"] = stage_accuracy
+            output["loss"] = output["loss"] + self.lambda_stage * stage_loss
 
         return output
 
@@ -567,6 +638,26 @@ class Gr00tN1d7ActionHead(nn.Module):
             features.state_features,
         )
 
+    @torch.no_grad()
+    def predict_stage_probs(
+        self, backbone_output: BatchFeature, action_input: BatchFeature
+    ) -> torch.Tensor:
+        """Stage probabilities (B, stage_num_groups, stage_num_classes) from the stage head, for
+        evaluation and diagnostics only -- NOT part of the served policy. Named
+        ``predict_stage_probs`` because ``self.predict_stage`` is the config flag."""
+        if not self.predict_stage:
+            raise RuntimeError(
+                "predict_stage_probs() called but this model's config has predict_stage=False "
+                "(no stage_head was constructed)."
+            )
+        features = self._encode_features(backbone_output, action_input)
+        logits = self.stage_head(
+            features.backbone_features,
+            backbone_output.backbone_attention_mask,
+            features.state_features,
+        )
+        return logits.view(-1, self.stage_num_groups, self.stage_num_classes).softmax(dim=-1)
+
     @property
     def device(self):
         return next(iter(self.parameters())).device
@@ -714,6 +805,14 @@ class Gr00tN1d7(PreTrainedModel):
         backbone_inputs, action_inputs = self.prepare_input(inputs)
         backbone_outputs = self.backbone(backbone_inputs)
         return self.action_head.predict_pose(backbone_outputs, action_inputs)
+
+    def predict_stage_probs(self, inputs: dict) -> torch.Tensor:
+        """Run the stage auxiliary head standalone (see
+        ``Gr00tN1d7ActionHead.predict_stage_probs``) -- for evaluation, never called by the
+        served policy."""
+        backbone_inputs, action_inputs = self.prepare_input(inputs)
+        backbone_outputs = self.backbone(backbone_inputs)
+        return self.action_head.predict_stage_probs(backbone_outputs, action_inputs)
 
     @property
     def device(self):

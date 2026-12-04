@@ -134,6 +134,16 @@ class Gr00tN1d7Config(PretrainedConfig):
     pose_head_hidden_dim: int = 512
     lambda_pose: float = 0.1  # weight of pose_loss in the combined loss
 
+    # Stage-prediction auxiliary head: classifies each stage group (e.g. each arm) into one of
+    # stage_num_classes task stages from the same pooled vision-language + state features as the
+    # pose head. Training-time only (never called by get_action); can run together with the
+    # pose head. Targets come from the `stage_target` modality: class indices, -1 = unknown.
+    predict_stage: bool = False
+    stage_num_groups: int = 2  # number of stage_target keys, e.g. left and right arm
+    stage_num_classes: int = 3  # e.g. approach, grasp, lift
+    stage_head_hidden_dim: int = 512
+    lambda_stage: float = 0.1  # weight of stage_loss in the combined loss
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         for key, value in kwargs.items():

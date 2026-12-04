@@ -75,6 +75,9 @@ class VLAStepData:
     action_loss_mask: dict[str, np.ndarray] | None = (
         None  # action_key -> (horizon, 1) weights multiplied into the action loss mask (training only)
     )
+    stage_targets: dict[str, np.ndarray] | None = (
+        None  # stage_key -> (horizon, 1) class indices, -1 = unknown (stage auxiliary head only)
+    )
 
     # Flexible metadata that can be extended by users
     metadata: dict[str, Any] = field(default_factory=dict)

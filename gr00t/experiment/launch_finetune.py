@@ -107,6 +107,11 @@ if __name__ == "__main__":
     config.model.lambda_pose = ft_config.lambda_pose
     config.model.target_pose_dim = ft_config.target_pose_dim
     config.model.pose_head_hidden_dim = ft_config.pose_head_hidden_dim
+    config.model.predict_stage = ft_config.predict_stage
+    config.model.lambda_stage = ft_config.lambda_stage
+    config.model.stage_num_groups = ft_config.stage_num_groups
+    config.model.stage_num_classes = ft_config.stage_num_classes
+    config.model.stage_head_hidden_dim = ft_config.stage_head_hidden_dim
     config.model.random_rotation_angle = ft_config.random_rotation_angle
     config.model.color_jitter_params = ft_config.color_jitter_params
     config.model.use_percentiles = ft_config.use_percentiles

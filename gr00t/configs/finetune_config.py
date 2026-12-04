@@ -91,6 +91,28 @@ class FinetuneConfig:
     """Hidden dimension of the pose auxiliary head's MLP. Only used when predict_target_pose is
     True."""
 
+    # --- Stage-prediction auxiliary head ---
+    predict_stage: bool = False
+    """If True, add the stage-prediction auxiliary head: a classifier over stage_num_classes task
+    stages per stage group (e.g. per arm), trained with soft cross-entropy on the `stage_target`
+    modality (class indices, -1 = unknown and skipped). With delta_indices=[0] the target is the
+    current stage; with a chunk (e.g. range(16)) it is the stage histogram over the chunk
+    ("chunk intent"). Datasets without stage labels contribute no stage loss. Training-time only:
+    get_action never calls the head. Can be combined with predict_target_pose."""
+
+    lambda_stage: float = 0.1
+    """Weight of the stage loss: loss = action_loss (+ lambda_pose * pose_loss) + lambda_stage *
+    stage_loss. Only used when predict_stage is True."""
+
+    stage_num_groups: int = 2
+    """Number of stage groups = keys of the `stage_target` modality (e.g. left and right arm)."""
+
+    stage_num_classes: int = 3
+    """Number of stage classes per group (e.g. approach, grasp, lift)."""
+
+    stage_head_hidden_dim: int = 512
+    """Hidden dimension of the stage head's MLP. Only used when predict_stage is True."""
+
     # --- Data Augmentation ---
     random_rotation_angle: int | None = None
     """Maximum rotation angle (in degrees) for random rotation augmentation of input images."""

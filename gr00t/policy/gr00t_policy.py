@@ -425,6 +425,24 @@ class Gr00tPolicy(BasePolicy):
             offset += 6
         return outputs
 
+    def predict_stage(self, observation: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Run the stage auxiliary head on `observation`, returning
+        ``{stage_key: (B, num_classes) probabilities}`` (e.g. per arm). Requires a checkpoint
+        trained with ``--predict-stage`` and a ``stage_target`` modality (raises otherwise);
+        never called by :meth:`get_action`. Meant for diagnostics, e.g. whether the model still
+        believes an arm is in its approach stage."""
+        if "stage_target" not in self.modality_configs:
+            raise ValueError(
+                "This checkpoint's embodiment has no 'stage_target' modality configured -- "
+                "it was not trained with the stage auxiliary head."
+            )
+        collated_inputs, _ = self._collate_observation(observation)
+        with torch.inference_mode():
+            probs = self.model.predict_stage_probs(**collated_inputs)
+        probs = probs.float().cpu().numpy()
+        keys = self.modality_configs["stage_target"].modality_keys
+        return {key: probs[:, i] for i, key in enumerate(keys)}
+
     def _get_action(
         self, observation: dict[str, Any], options: dict[str, Any] | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:

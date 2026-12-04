@@ -307,6 +307,23 @@ class Gr00tTrainer(Trainer):
         # Record last loss for testing purposes.
         self.loss = loss
 
+        # Auxiliary-head metrics at the logging interval. Stage metrics exist on every rank whenever
+        # the stage modality is configured, so they are averaged over ranks. pose_loss only exists
+        # when this rank's batch carries target poses (mixed datasets can differ per rank), so it is
+        # logged from rank 0 without a collective, which would otherwise hang.
+        if self.state.global_step % self.args.logging_steps == 0 and model.training:
+            logs = {}
+            if isinstance(outputs, dict):
+                for k in ("stage_loss", "stage_accuracy"):
+                    if k in outputs:
+                        logs[f"train_{k}"] = (
+                            self._nested_gather(outputs[k].detach().float()).mean().item()
+                        )
+                if "pose_loss" in outputs:
+                    logs["train_pose_loss_rank0"] = outputs["pose_loss"].detach().float().item()
+            if logs and self.args.local_rank in (-1, 0):
+                self.log(logs)
+
         # --------------------------------------------------------------
         # Accuracy calculation
         # --------------------------------------------------------------

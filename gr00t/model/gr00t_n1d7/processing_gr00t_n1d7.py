@@ -678,6 +678,24 @@ class Gr00tN1d7Processor(BaseProcessor):
         else:
             transformed_inputs_target_pose = None
 
+        # Stage labels for the stage auxiliary head: raw class indices per stage key and chunk step,
+        # (num_keys, horizon), -1 = unknown. The model turns them into a target distribution (it
+        # knows the number of classes). During training the loader always provides this modality
+        # when it is configured (-1 if the dataset has no labels), so every sample in a batch
+        # carries the key and collation stays aligned.
+        stage_config = self.modality_configs[embodiment_tag.value].get("stage_target")
+        if stage_config is not None and content.stage_targets:
+            transformed_inputs_stage_target = torch.from_numpy(
+                np.stack(
+                    [
+                        np.asarray(content.stage_targets[key], dtype=np.float32).reshape(-1)
+                        for key in stage_config.modality_keys
+                    ]
+                )
+            ).to(torch.get_default_dtype())
+        else:
+            transformed_inputs_stage_target = None
+
         # Concatenate states with optional dropout/noise augmentation
         state_keys = self.modality_configs[embodiment_tag.value]["state"].modality_keys
         exclude_state = self.exclude_state or getattr(
@@ -738,6 +756,8 @@ class Gr00tN1d7Processor(BaseProcessor):
             transformed_inputs["action_mask"] = action_mask
         if transformed_inputs_target_pose is not None:
             transformed_inputs["target_pose"] = transformed_inputs_target_pose
+        if transformed_inputs_stage_target is not None:
+            transformed_inputs["stage_target"] = transformed_inputs_stage_target
         transformed_inputs["embodiment_id"] = self.embodiment_id_mapping[embodiment_tag.value]
         return transformed_inputs
 

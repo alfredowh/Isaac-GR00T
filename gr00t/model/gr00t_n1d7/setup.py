@@ -100,6 +100,12 @@ class Gr00tN1d7Pipeline(ModelPipeline):
                 lambda_pose=self.config.model.lambda_pose,
                 target_pose_dim=self.config.model.target_pose_dim,
                 pose_head_hidden_dim=self.config.model.pose_head_hidden_dim,
+                # Stage-prediction auxiliary head: forwarded for the same reason as the pose head.
+                predict_stage=self.config.model.predict_stage,
+                lambda_stage=self.config.model.lambda_stage,
+                stage_num_groups=self.config.model.stage_num_groups,
+                stage_num_classes=self.config.model.stage_num_classes,
+                stage_head_hidden_dim=self.config.model.stage_head_hidden_dim,
                 transformers_loading_kwargs=self.transformers_loading_kwargs,
                 output_loading_info=True,
                 **self.transformers_loading_kwargs,
@@ -121,9 +127,21 @@ class Gr00tN1d7Pipeline(ModelPipeline):
             # auxiliary head (i.e. every checkpoint so far) -- from_pretrained already leaves
             # it at its random nn.Module init, same as mask_token above; only the error-tolerance
             # here needs to know that's expected, not a real checkpoint/config mismatch.
+            aux_heads = ("pose_head", "stage_head")
             other_missing = [
-                k for k in missing_keys if "mask_token" not in k and "pose_head" not in k
+                k
+                for k in missing_keys
+                if "mask_token" not in k and not any(h in k for h in aux_heads)
             ]
+            # Continuing from a checkpoint trained with an auxiliary head, without that head
+            # enabled, drops its weights on purpose: warn, don't fail.
+            dropped_aux = [k for k in unexpected_keys if any(h in k for h in aux_heads)]
+            if dropped_aux:
+                logging.warning(
+                    f"Dropping {len(dropped_aux)} auxiliary-head weights not used by this run: "
+                    f"{sorted({h for h in aux_heads for k in dropped_aux if h in k})}"
+                )
+                unexpected_keys = [k for k in unexpected_keys if k not in dropped_aux]
             errors = []
             if other_missing:
                 errors.append(f"Missing keys ({len(other_missing)}): {other_missing}")

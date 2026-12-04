@@ -56,13 +56,23 @@ LEROBOT_MODALITY_FILENAME = "modality.json"
 LEROBOT_STATS_FILE_NAME = "stats.json"
 LEROBOT_RELATIVE_STATS_FILE_NAME = "relative_stats.json"
 
-ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask", "pose_target", "loss_mask"]
+ALLOWED_MODALITIES = [
+    "video",
+    "state",
+    "action",
+    "language",
+    "mask",
+    "pose_target",
+    "loss_mask",
+    "stage_target",
+]
 DEFAULT_COLUMN_NAMES = {
     "state": "observation.state",
     "action": "action",
     # Written by data_processing/pose_estimation/prepare_aux_head_dataset.py.
     "pose_target": "observation.target_pose",
     "loss_mask": "loss_mask",
+    "stage_target": "stage_target",
 }
 
 LANG_KEYS = ["task", "sub_task"]
@@ -400,26 +410,35 @@ class LeRobotEpisodeLoader:
             for joint_group in joint_groups_df.columns:
                 loaded_df[f"{modality_type}.{joint_group}"] = joint_groups_df[joint_group]
 
-        # Optional per-action-key loss mask (training only). Datasets without a "loss_mask"
-        # block in meta/modality.json (e.g. sim demos) get all ones, i.e. no masking.
-        if "loss_mask" in self.modality_configs:
-            mask_keys = self.modality_configs["loss_mask"].modality_keys
-            if "loss_mask" in self.modality_meta:
-                mask_df = self._extract_joint_groups(original_df, mask_keys, "loss_mask")
-                missing = [k for k in mask_keys if k not in mask_df.columns]
-                assert not missing, (
-                    f"loss_mask keys {missing} not in {self.dataset_path}/meta/modality.json"
-                )
-                for key in mask_keys:
-                    loaded_df[f"loss_mask.{key}"] = mask_df[key]
-            else:
-                ones = pd.Series(
-                    [np.ones(1, dtype=np.float32)] * len(original_df), index=original_df.index
-                )
-                for key in mask_keys:
-                    loaded_df[f"loss_mask.{key}"] = ones
+        # Optional per-row training-only modalities. Datasets without the block in
+        # meta/modality.json still load: loss_mask as all ones (no masking), stage_target as -1
+        # (unknown stage, no stage loss). This lets labelled and unlabelled datasets be mixed.
+        for modality_type, fill in (("loss_mask", 1.0), ("stage_target", -1.0)):
+            self._load_optional_rows(original_df, loaded_df, modality_type, fill)
 
         return loaded_df
+
+    def _load_optional_rows(
+        self, original_df: pd.DataFrame, loaded_df: pd.DataFrame, modality_type: str, fill: float
+    ) -> None:
+        """Add ``{modality_type}.{key}`` columns, or ``fill`` when the dataset has no such block."""
+        if modality_type not in self.modality_configs:
+            return
+        keys = self.modality_configs[modality_type].modality_keys
+        if modality_type in self.modality_meta:
+            df = self._extract_joint_groups(original_df, keys, modality_type)
+            missing = [k for k in keys if k not in df.columns]
+            assert not missing, (
+                f"{modality_type} keys {missing} not in {self.dataset_path}/meta/modality.json"
+            )
+            for key in keys:
+                loaded_df[f"{modality_type}.{key}"] = df[key]
+        else:
+            filled = pd.Series(
+                [np.full(1, fill, dtype=np.float32)] * len(original_df), index=original_df.index
+            )
+            for key in keys:
+                loaded_df[f"{modality_type}.{key}"] = filled
 
     def _load_video_data(self, episode_index: int, indices: np.ndarray) -> dict[str, np.ndarray]:
         """
