@@ -161,7 +161,7 @@ class Gr00tPolicy(BasePolicy):
         self.modality_configs = {
             k: v
             for k, v in all_modality_configs[self.embodiment_tag.value].items()
-            if k != "rl_info"
+            if k not in ("rl_info", "loss_mask")
         }
         self.collate_fn = self.processor.collator
 

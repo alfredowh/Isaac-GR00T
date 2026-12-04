@@ -56,10 +56,11 @@ LEROBOT_MODALITY_FILENAME = "modality.json"
 LEROBOT_STATS_FILE_NAME = "stats.json"
 LEROBOT_RELATIVE_STATS_FILE_NAME = "relative_stats.json"
 
-ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask"]
+ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask", "loss_mask"]
 DEFAULT_COLUMN_NAMES = {
     "state": "observation.state",
     "action": "action",
+    "loss_mask": "loss_mask",
 }
 
 LANG_KEYS = ["task", "sub_task"]
@@ -394,6 +395,25 @@ class LeRobotEpisodeLoader:
             )
             for joint_group in joint_groups_df.columns:
                 loaded_df[f"{modality_type}.{joint_group}"] = joint_groups_df[joint_group]
+
+        # Optional per-action-key loss mask (training only). Datasets without a "loss_mask"
+        # block in meta/modality.json (e.g. sim demos) get all ones, i.e. no masking.
+        if "loss_mask" in self.modality_configs:
+            mask_keys = self.modality_configs["loss_mask"].modality_keys
+            if "loss_mask" in self.modality_meta:
+                mask_df = self._extract_joint_groups(original_df, mask_keys, "loss_mask")
+                missing = [k for k in mask_keys if k not in mask_df.columns]
+                assert not missing, (
+                    f"loss_mask keys {missing} not in {self.dataset_path}/meta/modality.json"
+                )
+                for key in mask_keys:
+                    loaded_df[f"loss_mask.{key}"] = mask_df[key]
+            else:
+                ones = pd.Series(
+                    [np.ones(1, dtype=np.float32)] * len(original_df), index=original_df.index
+                )
+                for key in mask_keys:
+                    loaded_df[f"loss_mask.{key}"] = ones
 
         return loaded_df
 

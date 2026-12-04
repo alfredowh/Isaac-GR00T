@@ -68,6 +68,9 @@ class VLAStepData:
         EmbodimentTag.NEW_EMBODIMENT
     )  # Optional embodiment tag for cross-embodiment training
     is_demonstration: bool = False  # Whether the step is a demonstration. If True, no loss should be computed for this step.
+    action_loss_mask: dict[str, np.ndarray] | None = (
+        None  # action_key -> (horizon, 1) weights multiplied into the action loss mask (training only)
+    )
 
     # Flexible metadata that can be extended by users
     metadata: dict[str, Any] = field(default_factory=dict)
