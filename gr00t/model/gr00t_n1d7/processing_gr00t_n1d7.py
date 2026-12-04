@@ -136,6 +136,33 @@ def build_processor(model_name: str, transformers_loading_kwargs: dict) -> Qwen3
     return Qwen3VLProcessor.from_pretrained(model_name, **transformers_loading_kwargs)
 
 
+def apply_action_loss_mask(
+    action_mask: torch.Tensor,
+    loss_mask: dict[str, np.ndarray],
+    action_keys: list[str],
+    action_key_dims: list[int],
+    action_horizon: int,
+) -> torch.Tensor:
+    """Multiply per-action-key, per-step weights into ``action_mask`` (max_horizon, max_dim) in place.
+
+    ``loss_mask[key]`` has shape (action_horizon, 1) or (action_horizon,): the weight of each chunk
+    step for every dim of that action key. Keys without an entry stay unmasked. Used to skip the
+    labels of an arm that is only waiting (docs/dagger_r1_per_arm_loss_mask.md in foundation-sim2real).
+    """
+    start = 0
+    for key, dim in zip(action_keys, action_key_dims):
+        if key in loss_mask:
+            weights = torch.as_tensor(np.asarray(loss_mask[key]), dtype=action_mask.dtype).reshape(
+                -1
+            )
+            assert weights.shape[0] == action_horizon, (
+                f"loss_mask[{key!r}] has {weights.shape[0]} steps, action horizon is {action_horizon}"
+            )
+            action_mask[:action_horizon, start : start + dim] *= weights[:, None]
+        start += dim
+    return action_mask
+
+
 class Gr00tN1d7DataCollator:
     def __init__(
         self,
@@ -582,6 +609,7 @@ class Gr00tN1d7Processor(BaseProcessor):
         if normalized_actions:
             # Concatenate actions
             action_keys = self.modality_configs[embodiment_tag.value]["action"].modality_keys
+            action_key_dims = [normalized_actions[key].shape[1] for key in action_keys]
             normalized_actions = torch.cat(
                 [torch.from_numpy(normalized_actions[key]) for key in action_keys],
                 dim=-1,
@@ -619,6 +647,14 @@ class Gr00tN1d7Processor(BaseProcessor):
             action_mask = torch.ones_like(normalized_actions)
             action_mask[action_horizon:] = 0
             action_mask[:, action_dim:] = 0
+            if getattr(content, "action_loss_mask", None):
+                apply_action_loss_mask(
+                    action_mask,
+                    content.action_loss_mask,
+                    action_keys,
+                    action_key_dims,
+                    action_horizon,
+                )
         else:
             assert not self.training, "Action is required in training mode"
             normalized_actions = None

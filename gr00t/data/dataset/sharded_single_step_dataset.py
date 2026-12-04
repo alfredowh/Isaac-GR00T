@@ -47,7 +47,7 @@ def extract_step_data(
                 raise KeyError(
                     f"{modality}.{key} not found in episode data, available keys: {episode_data.columns}"
                 )
-            if modality in ["state", "action", "pose_target"]:
+            if modality in ["state", "action", "pose_target", "loss_mask"]:
                 # Stack arrays for numerical modalities
                 step_data[modality][key] = np.vstack(
                     [
@@ -77,6 +77,7 @@ def extract_step_data(
         pose_targets=pose_target_data if pose_target_data else None,
         text=text,
         embodiment=embodiment_tag,
+        action_loss_mask=step_data.get("loss_mask") or None,
     )
     return vla_step_data
 
