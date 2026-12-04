@@ -17,6 +17,7 @@
 # This script tries to provide a similar user experience as current OSS.
 
 import json
+import math
 import os
 from pathlib import Path
 import torch
@@ -57,8 +58,8 @@ def build_dataset_specs(
         raise ValueError(
             f"--dataset-mix-ratios has {len(mix_ratios)} values for {len(dataset_paths)} dataset paths"
         )
-    if any(r <= 0 for r in mix_ratios):
-        raise ValueError(f"--dataset-mix-ratios must all be > 0, got {mix_ratios}")
+    if any(not math.isfinite(r) or r <= 0 for r in mix_ratios):
+        raise ValueError(f"--dataset-mix-ratios must all be finite and > 0, got {mix_ratios}")
     return [
         {"dataset_paths": [path], "mix_ratio": float(ratio), "embodiment_tag": embodiment_tag}
         for path, ratio in zip(dataset_paths, mix_ratios)
@@ -81,6 +82,8 @@ if __name__ == "__main__":
         load_modality_config(ft_config.modality_config_path)
 
     dataset_paths = [path for path in ft_config.dataset_path.split(os.pathsep) if path]
+    if ft_config.dataset_mix_ratios is not None and ft_config.ds_weights_alpha is not None:
+        raise ValueError("--dataset-mix-ratios cannot be combined with --ds-weights-alpha")
 
     config = get_default_config().load_dict(
         {
@@ -100,6 +103,10 @@ if __name__ == "__main__":
     config.model.tune_projector = ft_config.tune_projector
     config.model.tune_diffusion_model = ft_config.tune_diffusion_model
     config.model.state_dropout_prob = ft_config.state_dropout_prob
+    config.model.predict_target_pose = ft_config.predict_target_pose
+    config.model.lambda_pose = ft_config.lambda_pose
+    config.model.target_pose_dim = ft_config.target_pose_dim
+    config.model.pose_head_hidden_dim = ft_config.pose_head_hidden_dim
     config.model.random_rotation_angle = ft_config.random_rotation_angle
     config.model.color_jitter_params = ft_config.color_jitter_params
     config.model.use_percentiles = ft_config.use_percentiles

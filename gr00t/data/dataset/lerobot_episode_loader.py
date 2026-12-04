@@ -42,7 +42,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from gr00t.data.types import ModalityConfig
+from gr00t.data.types import ActionRepresentation, ModalityConfig
 from gr00t.utils.initial_actions import INITIAL_ACTIONS_FILENAME, load_initial_actions
 from gr00t.utils.video_utils import get_frames_by_indices
 
@@ -56,10 +56,12 @@ LEROBOT_MODALITY_FILENAME = "modality.json"
 LEROBOT_STATS_FILE_NAME = "stats.json"
 LEROBOT_RELATIVE_STATS_FILE_NAME = "relative_stats.json"
 
-ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask", "loss_mask"]
+ALLOWED_MODALITIES = ["video", "state", "action", "language", "mask", "pose_target", "loss_mask"]
 DEFAULT_COLUMN_NAMES = {
     "state": "observation.state",
     "action": "action",
+    # Written by data_processing/pose_estimation/prepare_aux_head_dataset.py.
+    "pose_target": "observation.target_pose",
     "loss_mask": "loss_mask",
 }
 
@@ -384,8 +386,10 @@ class LeRobotEpisodeLoader:
                     lambda x: self.tasks_map[x]
                 )
 
-        # Extract joint groups for state and action modalities
-        for modality_type in ["state", "action"]:
+        # Extract joint groups for state, action and pose_target modalities -- all three are
+        # flat per-row parquet columns sliced by meta/modality.json, unlike video/mask which are
+        # separate files.
+        for modality_type in ["state", "action", "pose_target"]:
             if modality_type not in self.modality_configs:
                 continue
             joint_groups_df = self._extract_joint_groups(
@@ -549,9 +553,21 @@ class LeRobotEpisodeLoader:
                         stat_type
                     ][start_idx:end_idx]
         stats = _to_plain_dict(dataset_statistics)
-        # Directly add relative action stats
-        if "relative_action" in self.stats:
-            stats["relative_action"] = self.stats["relative_action"]
+        # A cache can contain keys computed for other modality configurations.
+        # Only expose keys this config uses, just as for state and action.
+        action_config = self.modality_configs["action"]
+        if "relative_action" in self.stats and action_config.action_configs is not None:
+            cached = self.stats["relative_action"]
+            relative_keys = [
+                key
+                for key, config in zip(action_config.modality_keys, action_config.action_configs)
+                if config.rep == ActionRepresentation.RELATIVE
+            ]
+            missing = [key for key in relative_keys if key not in cached]
+            if missing:
+                raise ValueError(f"Missing relative action statistics for {self.dataset_path}: {missing}")
+            if relative_keys:
+                stats["relative_action"] = {key: cached[key] for key in relative_keys}
         return stats
 
     def create_language_from_meta(

@@ -23,12 +23,14 @@ ShardedMixtureDataset tests use lightweight mock ShardedDataset instances.
 
 from unittest.mock import MagicMock, patch
 
+from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
 from gr00t.data.dataset.sharded_mixture_dataset import (
     ShardedMixtureDataset,
     _get_default_pg_tensor_device,
     merge_statistics,
 )
 from gr00t.data.interfaces import ShardedDataset
+from gr00t.data.types import ActionConfig, ActionFormat, ActionRepresentation, ActionType, ModalityConfig
 import numpy as np
 import pytest
 import torch
@@ -208,6 +210,42 @@ class TestMergeStatistics:
         stats = [{"__fingerprints__": {}}]
         merged = merge_statistics(stats, [1.0], is_relative_stats=True)
         assert merged == {}
+
+    def test_merge_ignores_relative_cache_entries_for_other_configs(self):
+        loader = LeRobotEpisodeLoader.__new__(LeRobotEpisodeLoader)
+        loader.dataset_path = "/fake/dataset"
+        loader.modality_configs = {
+            "state": ModalityConfig(delta_indices=[0], modality_keys=["joint"]),
+            "action": ModalityConfig(
+                delta_indices=[0],
+                modality_keys=["joint"],
+                action_configs=[
+                    ActionConfig(
+                        ActionRepresentation.RELATIVE, ActionType.NON_EEF, ActionFormat.DEFAULT
+                    )
+                ],
+            ),
+        }
+        loader.modality_meta = {
+            modality: {"joint": {"start": 0, "end": 1}} for modality in ("state", "action")
+        }
+        stats = {key: [0.0] for key in ("min", "max", "mean", "std", "q01", "q99")}
+        loader.stats = {
+            "observation.state": stats,
+            "action": stats,
+            "relative_action": {"left_eef": stats, "joint": stats},
+        }
+        sim = loader.get_dataset_statistics()["relative_action"]
+        loader.stats["relative_action"] = {"joint": {**stats, "mean": [2.0]}}
+        real = loader.get_dataset_statistics()["relative_action"]
+
+        merged = merge_statistics([sim, real], [0.7, 0.3], is_relative_stats=True)
+        assert set(merged) == {"joint"}
+        np.testing.assert_allclose(merged["joint"]["mean"], [0.6])
+
+        loader.stats["relative_action"] = {"left_eef": stats}
+        with pytest.raises(ValueError, match=r"/fake/dataset: .*joint"):
+            loader.get_dataset_statistics()
 
 
 # ---------------------------------------------------------------------------
